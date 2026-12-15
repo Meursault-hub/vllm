@@ -204,3 +204,53 @@ For draft models that advance positions, the fused path is enabled only when eve
 MRV2 changes should meet a higher code quality bar. Features should be designed from first principles in the MRV2 design context, not ported from other model runners.
 
 A key requirement is preserving modularity and clean abstraction boundaries, even if that requires more upfront design iteration.
+
+## Experimental Rust batch state backend
+
+The GPU runner uses Python by default. Set `VLLM_BATCH_STATE_BACKEND=rust`
+before starting **each worker** to use a separately installed PyO3 wheel for
+slot allocation, recycling and allowed-token policy updates. The scheduling
+order, Python index tables, other sampling parameters, KV cache and Triton
+kernels are unchanged. No Rust toolchain is required for the default path.
+
+### Build from a source checkout
+
+On Linux x86-64, use rustup with Rust 1.99.1 and the
+[Verus binary release](https://github.com/verus-lang/verus/releases/tag/release%2F0.2026.10.18.7d82994)
+matching that compiler. Put the extracted directory containing `verus` and
+its libraries on `PATH`. Activate a working vLLM development environment
+and run from the repository root:
+
+```bash
+rustup toolchain install 1.99.1 --profile minimal
+uv pip install maturin==1.16.0
+bash tools/verified_batch/build.sh
+uv pip install --reinstall tools/verified_batch/target/wheels/*.whl
+python -I tools/verified_batch/check.py
+```
+
+The script verifies and compiles `batch.rs` into a Rust library before
+linking it into the wheel. Rebuild and reinstall after editing either Rust
+file. The standalone check compares the core source hash and exercises the
+native API. The wheel is independent of the Rust serving frontend. Install
+the same wheel on every worker using this backend.
+
+### Select and test the backend
+
+```bash
+VLLM_BATCH_STATE_BACKEND=python python -m pytest -q tests/v1/worker/test_gpu_logit_bias.py
+VLLM_BATCH_STATE_BACKEND=rust python -m pytest -q tests/v1/worker/test_gpu_logit_bias.py
+```
+
+An explicit Rust selection fails during state initialization if the wheel
+cannot load. Unset the variable and restart the workers to return to Python.
+
+### Verification scope
+
+The GPU runner uses the verified `set_sparse` operation. It checks the slot,
+length and token bounds before replacing a single list. A rejected update
+preserves the entire policy table. An empty list resets the policy on reuse.
+The standalone dense batch API is included for comparison and is not the
+runner's slot allocator. The LIFO allocator, PyO3 boundary, Python mirrors
+and GPU execution are outside the Verus proof. The optional path adds
+host-side state and copies. No throughput improvement is claimed.

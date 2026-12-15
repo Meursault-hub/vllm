@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     VLLM_MAIN_CUDA_VERSION: str = "13.2"
     VLLM_FLOAT32_MATMUL_PRECISION: Literal["highest", "high", "medium"] = "highest"
     VLLM_BATCH_INVARIANT: bool = False
+    VLLM_BATCH_STATE_BACKEND: Literal["python", "rust"] = "python"
     VLLM_TRITON_USE_TD: bool | None = None
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
@@ -691,6 +692,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Unset disables the check. See `torch.cuda.set_sync_debug_mode`.
     "VLLM_GPU_SYNC_CHECK": env_with_choices(
         "VLLM_GPU_SYNC_CHECK", None, ["warn", "error"]
+    ),
+    # Experimental GPU request slot and allowed-token state backend.
+    "VLLM_BATCH_STATE_BACKEND": env_with_choices(
+        "VLLM_BATCH_STATE_BACKEND", "python", ["python", "rust"]
     ),
     # Maximum number of compilation jobs to run in parallel.
     # By default this is the number of CPUs

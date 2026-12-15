@@ -50,8 +50,7 @@ def _only_stop_token_left(num_rows: int) -> torch.Tensor:
     return logits
 
 
-def _apply(logits: torch.Tensor, structured: list[bool]) -> torch.Tensor:
-    """Run the fused bias kernel with one logits row per request."""
+def _make_state() -> LogitBiasState:
     req_states = RequestState(
         max_num_reqs=4,
         max_model_len=64,
@@ -63,12 +62,12 @@ def _apply(logits: torch.Tensor, structured: list[bool]) -> torch.Tensor:
     # add_request() reads prompt_len per slot; every slot here uses the same one.
     req_states.prompt_len.np[:] = PROMPT_LEN
 
-    state = LogitBiasState(None, LogitsProcRequestState.from_request_state(req_states))
-    for req_idx, is_structured in enumerate(structured):
-        state.add_request(req_idx, _params(is_structured))
-    state.apply_staged_writes()
+    return LogitBiasState(None, LogitsProcRequestState.from_request_state(req_states))
 
-    num_reqs = len(structured)
+
+def _apply_state(state: LogitBiasState, logits: torch.Tensor) -> torch.Tensor:
+    state.apply_staged_writes()
+    num_reqs = logits.shape[0]
     idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device=DEVICE)
     state.apply(
         logits,
@@ -83,6 +82,31 @@ def _apply(logits: torch.Tensor, structured: list[bool]) -> torch.Tensor:
         ),
     )
     return logits.cpu()
+
+
+def _apply(logits: torch.Tensor, structured: list[bool]) -> torch.Tensor:
+    """Run the fused bias kernel with one logits row per request."""
+    state = _make_state()
+    for req_idx, is_structured in enumerate(structured):
+        state.add_request(req_idx, _params(is_structured))
+    return _apply_state(state, logits)
+
+
+def test_v2_allowed_tokens_reset_on_slot_reuse():
+    state = _make_state()
+    state.add_request(0, SamplingParams(allowed_token_ids=[STOP_TOKEN]))
+    state.add_request(1, SamplingParams(allowed_token_ids=[OTHER_TOKEN]))
+    logits = torch.arange(VOCAB_SIZE, dtype=torch.float32, device=DEVICE).repeat(2, 1)
+
+    expected = torch.full_like(logits, -float("inf"), device="cpu")
+    expected[0, STOP_TOKEN] = STOP_TOKEN
+    expected[1, OTHER_TOKEN] = OTHER_TOKEN
+    assert torch.equal(_apply_state(state, logits.clone()), expected)
+
+    # Keep slot 1 restricted so the kernel still runs for the reused slot.
+    state.add_request(0, SamplingParams())
+    expected[0] = torch.arange(VOCAB_SIZE)
+    assert torch.equal(_apply_state(state, logits), expected)
 
 
 def test_v2_min_tokens_restores_stop_token_when_row_would_be_empty():
@@ -115,3 +139,25 @@ def test_v2_min_tokens_mixed_batch_gates_restore_per_request():
 
     assert out[0, STOP_TOKEN] == 1.0
     assert torch.isneginf(out[1]).all()
+
+
+def test_v2_recycled_slot_preserves_live_request():
+    states = RequestState(
+        max_num_reqs=2,
+        max_model_len=64,
+        max_num_batched_tokens=16,
+        num_speculative_steps=1,
+        vocab_size=VOCAB_SIZE,
+        device=DEVICE,
+    )
+    for request in ("A", "B"):
+        states.add_request(request, PROMPT_LEN, [1, 2], 0, 4)
+    states.apply_staged_writes()
+    original = states.req_id_to_index.copy()
+    assert states.remove_request("A") == original["A"]
+    assert states.remove_request("A") is None
+
+    states.add_request("C", PROMPT_LEN, [2, 3], 0, 4)
+    states.apply_staged_writes()
+    assert states.req_id_to_index == {"B": original["B"], "C": original["A"]}
+    assert states.index_to_req_id == {original["B"]: "B", original["A"]: "C"}

@@ -7,6 +7,7 @@ import torch
 
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.batch_backend import get_batch_backend
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
 from vllm.v1.worker.gpu.sample.logits_processor.interface import (
     LogitsContext,
@@ -27,6 +28,14 @@ class LogitBiasState(LogitsProcessor):
         self.prompt_len_np = req_states.prompt_len.np
         max_num_reqs = req_states.max_num_reqs
         device = req_states.device
+        backend = get_batch_backend()
+        self._policies = (
+            backend.SparsePolicies(
+                max_num_reqs, req_states.vocab_size, MAX_NUM_ALLOWED_TOKEN_IDS
+            )
+            if backend
+            else None
+        )
 
         # Allowed token IDs.
         self.num_allowed_token_ids = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
@@ -61,6 +70,8 @@ class LogitBiasState(LogitsProcessor):
 
         # Allowed token IDs.
         allowed_token_ids = sampling_params.allowed_token_ids
+        if self._policies is not None:
+            allowed_token_ids = self._policies.replace(req_idx, allowed_token_ids or [])
         if allowed_token_ids:
             num_allowed_token_ids = len(allowed_token_ids)
             if num_allowed_token_ids > MAX_NUM_ALLOWED_TOKEN_IDS:

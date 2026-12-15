@@ -3,6 +3,7 @@
 import numpy as np
 import torch
 
+from vllm.v1.worker.gpu.batch_backend import get_batch_backend
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
 
 
@@ -27,7 +28,9 @@ class RequestState:
 
         self.req_id_to_index: dict[str, int] = {}
         self.index_to_req_id: dict[int, str] = {}
-        self.free_indices = list(range(max_num_reqs))
+        backend = get_batch_backend()
+        self._slots = backend.StableSlots(max_num_reqs) if backend else None
+        self.free_indices = list(range(max_num_reqs)) if backend is None else []
 
         # NOTE(woosuk): This tensor can be extremely large (e.g., several GBs)
         # depending on the configured max_num_reqs and max_model_len.
@@ -96,8 +99,11 @@ class RequestState:
         num_computed_tokens: int,
         max_tokens: int,
     ) -> None:
-        assert len(self.free_indices) > 0, "No free indices"
-        req_idx = self.free_indices.pop()
+        if self._slots is None:
+            assert len(self.free_indices) > 0, "No free indices"
+            req_idx = self.free_indices.pop()
+        else:
+            req_idx = self._slots.add(req_id)
         self.req_id_to_index[req_id] = req_idx
         self.index_to_req_id[req_idx] = req_id
 
@@ -127,8 +133,11 @@ class RequestState:
     def remove_request(self, req_id: str) -> int | None:
         """Return the freed slot index, or None if the request was not found."""
         req_idx = self.req_id_to_index.pop(req_id, None)
+        if self._slots is not None and self._slots.remove(req_id) != req_idx:
+            raise RuntimeError("Rust and Python request slot mappings disagree")
         if req_idx is None:
             return None
         self.index_to_req_id.pop(req_idx, None)
-        self.free_indices.append(req_idx)
+        if self._slots is None:
+            self.free_indices.append(req_idx)
         return req_idx
